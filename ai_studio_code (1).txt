@@ -1,0 +1,801 @@
+import 'dotenv/config';
+import express from 'express';
+import { createServer as createViteServer } from 'vite';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { randomUUID } from 'node:crypto';
+import { GoogleGenAI } from '@google/genai';
+import type {
+  AgentRunRequest,
+  AgentSSEEvent,
+  ConnectorConfig,
+  KnowledgeNote,
+  MemoryItem,
+  ThinkingDepth,
+  ToolId,
+} from './src/types/agent.ts';
+import { getToolLabel, isSafeHttpUrl } from './src/utils/agentHelpers.ts';
+import {
+  MAX_CONNECTORS,
+  getConnectorToolName,
+  isConnectorToolName,
+  sanitizeConnectorConfig,
+} from './src/utils/connectors.ts';
+import {
+  MAX_MEMORIES,
+  formatMemoriesForPrompt,
+  isValidMemoryCategory,
+} from './src/utils/memory.ts';
+import { parseYouTubeUrl } from './src/utils/youtube.ts';
+import { buildGeminiTools, executeAgentTool } from './server/agentTools.ts';
+import { executeConnectorRequest } from './server/connectorRunner.ts';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const MODEL_NAME = 'gemini-helium';
+const MAX_AGENT_ITERATIONS = 8;
+const PORT = Number(process.env.PORT || 3000);
+
+function getGeminiClient(): GoogleGenAI | null {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) return null;
+  return new GoogleGenAI({
+    apiKey,
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } },
+  });
+}
+
+function formatApiError(err: unknown): { message: string; code?: string } {
+  const raw = err instanceof Error ? err.message : String(err);
+  const statusMatch = raw.match(/\b(400|401|403|404|429|500|502|503)\b/);
+  const code = statusMatch ? statusMatch[1] : undefined;
+
+  if (/API_KEY_INVALID|invalid.*api.?key|PERMISSION_DENIED/i.test(raw) || code === '403') {
+    return {
+      code: code ?? '403',
+      message:
+        'The Gemini API key was rejected or is missing permissions. Please verify your key in Settings > Secrets.',
+    };
+  }
+  if (/RESOURCE_EXHAUSTED|quota|rate limit/i.test(raw) || code === '429') {
+    return {
+      code: '429',
+      message:
+        'Gemini API quota or rate limit reached. Wait a moment and retry, or select a billing-enabled key in Settings > Secrets.',
+    };
+  }
+  if (/NOT_FOUND/i.test(raw) || code === '404') {
+    return {
+      code: '404',
+      message: `Model "${MODEL_NAME}" was not found for this API key. Check your key configuration in Settings > Secrets.`,
+    };
+  }
+  return {
+    code,
+    message: raw.length > 260 ? `${raw.slice(0, 260)}...` : raw,
+  };
+}
+
+function isRetryableError(err: unknown): boolean {
+  const raw = err instanceof Error ? err.message : String(err);
+  return /\b(429|500|502|503|504)\b|ECONNRESET|ETIMEDOUT|overloaded|unavailable/i.test(raw);
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function extractThoughtText(step: Record<string, unknown>): string {
+  const summary = step.summary;
+  if (!Array.isArray(summary)) return '';
+  return summary
+    .filter(
+      (block): block is { type: string; text: string } =>
+        !!block &&
+        typeof block === 'object' &&
+        (block as { type?: unknown }).type === 'text' &&
+        typeof (block as { text?: unknown }).text === 'string'
+    )
+    .map((block) => block.text)
+    .join('')
+    .trim();
+}
+
+function normalizeDepth(raw: unknown): ThinkingDepth {
+  if (raw === 'low' || raw === 'medium' || raw === 'high') return raw;
+  return 'medium';
+}
+
+const VALID_TOOL_IDS = new Set<ToolId>([
+  'google_search',
+  'url_context',
+  'youtube_video_info',
+  'youtube_channel_videos',
+  'youtube_format_links',
+  'calculate',
+  'convert_units',
+  'create_plan',
+  'remember_memory',
+  'recall_memory',
+  'forget_memory',
+  'search_notes',
+  'save_note',
+  'draft_artifact',
+]);
+
+function normalizeTools(raw: unknown): ToolId[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((item): item is ToolId => typeof item === 'string' && VALID_TOOL_IDS.has(item as ToolId));
+}
+
+function writeSSE(res: express.Response, event: AgentSSEEvent): void {
+  if (res.writableEnded) return;
+  res.write(`data: ${JSON.stringify(event)}\n\n`);
+}
+
+async function startServer() {
+  const app = express();
+  app.use(express.json({ limit: '4mb' }));
+
+  app.get('/api/health', (_req, res) => {
+    res.json({
+      ok: true,
+      configured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+      model: MODEL_NAME,
+    });
+  });
+
+  app.post('/api/connectors/test', async (req, res) => {
+    const body = (req.body ?? {}) as { connector?: unknown; args?: unknown };
+    const sanitized = sanitizeConnectorConfig(body.connector);
+    if (!sanitized) {
+      res.status(400).json({
+        ok: false,
+        status: 0,
+        durationMs: 0,
+        url: '',
+        preview: '',
+        error: 'Invalid connector configuration. Check name, description, and https:// URL.',
+      });
+      return;
+    }
+    const rawArgs =
+      body.args && typeof body.args === 'object' && !Array.isArray(body.args)
+        ? (body.args as Record<string, unknown>)
+        : sanitized.sampleArgs ?? {};
+    const result = await executeConnectorRequest(sanitized, rawArgs);
+    res.json(result);
+  });
+
+  app.post('/api/agent/run', async (req, res) => {
+    const body = (req.body ?? {}) as Partial<AgentRunRequest>;
+    const messages = Array.isArray(body.messages) ? body.messages : [];
+    const cleanedMessages = messages
+      .filter(
+        (m): m is { role: 'user' | 'assistant'; content: string } =>
+          !!m &&
+          (m.role === 'user' || m.role === 'assistant') &&
+          typeof m.content === 'string' &&
+          m.content.trim().length > 0
+      )
+      .slice(-24);
+
+    if (cleanedMessages.length === 0 || cleanedMessages[cleanedMessages.length - 1].role !== 'user') {
+      res.status(400).json({ error: 'Provide at least one user message to run the agent.' });
+      return;
+    }
+
+    const ai = getGeminiClient();
+    if (!ai) {
+      res.status(503).json({
+        error:
+          'GEMINI_API_KEY is not configured on the server. Add your key in Settings > Secrets and try again.',
+      });
+      return;
+    }
+
+    // Set up SSE headers
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    let closed = false;
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        closed = true;
+      }
+    });
+
+    const emit = (event: AgentSSEEvent) => {
+      if (!closed) writeSSE(res, event);
+    };
+
+    const runStart = Date.now();
+    emit({ type: 'run_started', startedAt: runStart });
+
+    const workingConnectors: ConnectorConfig[] = Array.isArray(body.connectors)
+      ? body.connectors
+          .map((item) => sanitizeConnectorConfig(item))
+          .filter((c): c is ConnectorConfig => c !== null && c.enabled)
+          .slice(0, MAX_CONNECTORS)
+      : [];
+
+    const enabledTools = normalizeTools(body.enabledTools);
+    const geminiTools = buildGeminiTools(enabledTools, workingConnectors);
+    const depth = normalizeDepth(body.depth);
+    const agentName =
+      typeof body.agent?.name === 'string' && body.agent.name.trim()
+        ? body.agent.name.trim().slice(0, 60)
+        : 'Relay';
+    const baseInstructions =
+      typeof body.agent?.instructions === 'string' && body.agent.instructions.trim()
+        ? body.agent.instructions.trim().slice(0, 4000)
+        : 'You are Relay, a helpful multi-tool AI agent.';
+
+    const workingNotes: KnowledgeNote[] = Array.isArray(body.notes)
+      ? body.notes
+          .filter(
+            (n): n is KnowledgeNote =>
+              !!n &&
+              typeof n.id === 'string' &&
+              typeof n.title === 'string' &&
+              typeof n.content === 'string'
+          )
+          .slice(0, 50)
+          .map((n) => ({
+            id: n.id,
+            title: n.title.slice(0, 120),
+            content: n.content.slice(0, 4000),
+            category: typeof n.category === 'string' ? n.category.slice(0, 40) : 'General',
+            updatedAt: typeof n.updatedAt === 'number' ? n.updatedAt : Date.now(),
+            createdBy: n.createdBy === 'agent' ? 'agent' : 'user',
+          }))
+      : [];
+
+    const workingMemories: MemoryItem[] = Array.isArray(body.memories)
+      ? body.memories
+          .filter(
+            (m): m is MemoryItem =>
+              !!m &&
+              typeof m.id === 'string' &&
+              typeof m.key === 'string' &&
+              typeof m.value === 'string' &&
+              m.key.trim().length > 0 &&
+              m.value.trim().length > 0
+          )
+          .slice(0, MAX_MEMORIES)
+          .map((m) => ({
+            id: m.id,
+            key: m.key.trim().slice(0, 80),
+            value: m.value.trim().slice(0, 600),
+            category: isValidMemoryCategory(m.category) ? m.category : 'fact',
+            source: m.source === 'agent' ? 'agent' : 'user',
+            createdAt: typeof m.createdAt === 'number' ? m.createdAt : Date.now(),
+            updatedAt: typeof m.updatedAt === 'number' ? m.updatedAt : Date.now(),
+          }))
+      : [];
+
+    const memoryToolsEnabled = enabledTools.some((t) => t.endsWith('_memory'));
+    const memoryPromptBlock =
+      memoryToolsEnabled && workingMemories.length > 0
+        ? formatMemoriesForPrompt(workingMemories)
+        : '';
+
+    const connectorPromptBlock =
+      workingConnectors.length > 0
+        ? `Connected external API connectors available as tools: ${workingConnectors
+            .map((c) => `${c.name} (${getConnectorToolName(c.slug)})`)
+            .join(', ')}.`
+        : '';
+
+    const nowIso = new Date().toISOString();
+    const systemInstruction = [
+      baseInstructions,
+      `Agent name: ${agentName}. Current date/time (UTC): ${nowIso}.`,
+      memoryPromptBlock,
+      connectorPromptBlock,
+      workingNotes.length > 0
+        ? `The user currently has ${workingNotes.length} workspace note(s) stored. Call search_notes if you need to check them.`
+        : 'No workspace notes are currently stored.',
+      'When calling create_plan, mark steps in_progress or done as you work through them. Keep answers clear, well-structured in Markdown, and honest about what tools returned.',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    // Build stateless conversation history in Interactions API step format
+    const historySteps: Array<Record<string, unknown>> = cleanedMessages.map((msg) => ({
+      type: msg.role === 'user' ? 'user_input' : 'model_output',
+      content: [{ type: 'text', text: msg.content }],
+    }));
+
+    const seenCitations = new Set<string>();
+    const seenToolCallIds = new Set<string>();
+    let iterations = 0;
+
+    try {
+      for (let iter = 1; iter <= MAX_AGENT_ITERATIONS; iter += 1) {
+        if (closed) break;
+        iterations = iter;
+        emit({ type: 'iteration', index: iter });
+
+        let streamedTextInIter = false;
+        let lastErr: unknown = null;
+        let reconstructedSteps: Array<Record<string, unknown>> = [];
+
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+          if (closed) break;
+          const stepMap = new Map<
+            number,
+            {
+              raw: Record<string, unknown>;
+              textParts: string[];
+              argChunks: string[];
+              thoughtSummaryParts: string[];
+              annotations: Array<Record<string, unknown>>;
+            }
+          >();
+          const stepOrder: number[] = [];
+
+          const ensureSlot = (index: number, initial?: Record<string, unknown>) => {
+            let slot = stepMap.get(index);
+            if (!slot) {
+              slot = {
+                raw: initial ? { ...initial } : {},
+                textParts: [],
+                argChunks: [],
+                thoughtSummaryParts: [],
+                annotations: [],
+              };
+              stepMap.set(index, slot);
+              stepOrder.push(index);
+            } else if (initial) {
+              slot.raw = { ...slot.raw, ...initial };
+            }
+            return slot;
+          };
+
+          try {
+            const createParams: Record<string, unknown> = {
+              model: MODEL_NAME,
+              input: historySteps,
+              system_instruction: systemInstruction,
+              generation_config: { thinking_level: depth },
+              stream: true,
+              store: false,
+            };
+            if (geminiTools.length > 0) {
+              createParams.tools = geminiTools;
+            }
+
+            const stream = await ai.interactions.create(
+              createParams as unknown as Parameters<typeof ai.interactions.create>[0]
+            );
+
+            for await (const rawEvent of stream as unknown as AsyncIterable<Record<string, unknown>>) {
+              if (closed) break;
+              const eventType = rawEvent.event_type;
+              const idx = typeof rawEvent.index === 'number' ? rawEvent.index : -1;
+
+              if (eventType === 'step.start' && idx >= 0) {
+                const startStep = (rawEvent.step ?? {}) as Record<string, unknown>;
+                ensureSlot(idx, startStep);
+                // Announce built-in search or url_context immediately when started
+                if (startStep.type === 'google_search_call') {
+                  const callId =
+                    typeof startStep.id === 'string' ? startStep.id : `search-${randomUUID()}`;
+                  ensureSlot(idx, { id: callId });
+                  if (!seenToolCallIds.has(callId)) {
+                    seenToolCallIds.add(callId);
+                    emit({
+                      type: 'tool_call',
+                      id: callId,
+                      name: 'google_search',
+                      label: 'Google Search',
+                      args:
+                        startStep.arguments && typeof startStep.arguments === 'object'
+                          ? (startStep.arguments as Record<string, unknown>)
+                          : undefined,
+                      kind: 'search',
+                    });
+                  }
+                } else if (startStep.type === 'url_context_call') {
+                  const callId =
+                    typeof startStep.id === 'string' ? startStep.id : `url-${randomUUID()}`;
+                  ensureSlot(idx, { id: callId });
+                  if (!seenToolCallIds.has(callId)) {
+                    seenToolCallIds.add(callId);
+                    emit({
+                      type: 'tool_call',
+                      id: callId,
+                      name: 'url_context',
+                      label: 'URL Reader',
+                      args:
+                        startStep.arguments && typeof startStep.arguments === 'object'
+                          ? (startStep.arguments as Record<string, unknown>)
+                          : undefined,
+                      kind: 'url_read',
+                    });
+                  }
+                }
+              } else if (eventType === 'step.delta' && idx >= 0) {
+                const delta = (rawEvent.delta ?? {}) as Record<string, unknown>;
+                const slot = ensureSlot(idx);
+
+                if (typeof delta.signature === 'string' && delta.signature) {
+                  slot.raw.signature = delta.signature;
+                }
+
+                if (delta.type === 'text' && typeof delta.text === 'string' && delta.text.length > 0) {
+                  if (slot.raw.type === 'thought') {
+                    slot.thoughtSummaryParts.push(delta.text);
+                  } else {
+                    slot.textParts.push(delta.text);
+                    streamedTextInIter = true;
+                    emit({ type: 'delta', text: delta.text });
+                  }
+                } else if (delta.type === 'thought_summary') {
+                  const summary = delta.content ?? delta.summary;
+                  if (typeof summary === 'string') {
+                    slot.thoughtSummaryParts.push(summary);
+                  } else if (summary && typeof summary === 'object') {
+                    const obj = summary as Record<string, unknown>;
+                    if (obj.type === 'text' && typeof obj.text === 'string') {
+                      slot.thoughtSummaryParts.push(obj.text);
+                    }
+                  }
+                } else if (delta.type === 'arguments_delta') {
+                  if (typeof delta.arguments === 'string') {
+                    slot.argChunks.push(delta.arguments);
+                  } else if (delta.arguments && typeof delta.arguments === 'object') {
+                    slot.raw.arguments = delta.arguments;
+                  }
+                } else if (typeof delta.text === 'string' && delta.text.length > 0 && slot.raw.type === 'thought') {
+                  slot.thoughtSummaryParts.push(delta.text);
+                }
+
+                if (Array.isArray(delta.annotations)) {
+                  for (const ann of delta.annotations) {
+                    if (ann && typeof ann === 'object') {
+                      slot.annotations.push(ann as Record<string, unknown>);
+                    }
+                  }
+                }
+
+                if (delta.result !== undefined) {
+                  slot.raw.result = delta.result;
+                }
+                if (delta.arguments && typeof delta.arguments === 'object') {
+                  slot.raw.arguments = delta.arguments;
+                }
+              } else if (eventType === 'step.stop' && idx >= 0) {
+                const stopStep = rawEvent.step as Record<string, unknown> | undefined;
+                if (stopStep && typeof stopStep === 'object') {
+                  ensureSlot(idx, stopStep);
+                }
+              } else if (eventType === 'interaction.completed') {
+                const completed = rawEvent.interaction as Record<string, unknown> | undefined;
+                if (completed && Array.isArray(completed.steps) && completed.steps.length > 0) {
+                  reconstructedSteps = completed.steps as Array<Record<string, unknown>>;
+                }
+              }
+            }
+
+            if (reconstructedSteps.length === 0) {
+              reconstructedSteps = stepOrder
+                .sort((a, b) => a - b)
+                .map((idx) => {
+                  const slot = stepMap.get(idx)!;
+                  const step: Record<string, unknown> = { ...slot.raw };
+
+                  if (step.type === 'function_call') {
+                    if (slot.argChunks.length > 0) {
+                      const rawArgs = slot.argChunks.join('').trim();
+                      if (rawArgs) {
+                        try {
+                          step.arguments = JSON.parse(rawArgs);
+                        } catch {
+                          step.arguments = {};
+                        }
+                      }
+                    } else if (!step.arguments || typeof step.arguments !== 'object') {
+                      step.arguments = {};
+                    }
+                  } else if (step.type === 'thought') {
+                    const summaryText = slot.thoughtSummaryParts.join('').trim();
+                    if (summaryText) {
+                      step.summary = [{ type: 'text', text: summaryText }];
+                    }
+                  } else if (step.type === 'model_output' || (!step.type && slot.textParts.length > 0)) {
+                    step.type = 'model_output';
+                    const fullText = slot.textParts.join('');
+                    const textBlock: Record<string, unknown> = { type: 'text', text: fullText };
+                    if (slot.annotations.length > 0) {
+                      textBlock.annotations = slot.annotations;
+                    }
+                    step.content = [textBlock];
+                  }
+
+                  return step;
+                });
+            }
+
+            lastErr = null;
+            break;
+          } catch (err) {
+            lastErr = err;
+            if (attempt === 0 && isRetryableError(err) && !streamedTextInIter && !closed) {
+              await sleep(750);
+              continue;
+            }
+            throw err;
+          }
+        }
+
+        if (closed) break;
+        if (lastErr) throw lastErr;
+
+        const turnSteps = reconstructedSteps;
+
+        // Emit thoughts, built-in tool events, and citations from completed turn steps
+        const functionCalls: Array<{
+          id: string;
+          name: string;
+          arguments: Record<string, unknown>;
+        }> = [];
+
+        for (const step of turnSteps) {
+          const stepType = step.type;
+
+          if (stepType === 'thought') {
+            const text = extractThoughtText(step);
+            if (text) {
+              emit({
+                type: 'thought',
+                id: `thought-${randomUUID()}`,
+                text,
+              });
+            }
+          } else if (stepType === 'google_search_call') {
+            const callId = typeof step.id === 'string' ? step.id : `search-${randomUUID()}`;
+            if (!seenToolCallIds.has(callId)) {
+              seenToolCallIds.add(callId);
+              const args =
+                step.arguments && typeof step.arguments === 'object'
+                  ? (step.arguments as Record<string, unknown>)
+                  : undefined;
+              emit({
+                type: 'tool_call',
+                id: callId,
+                name: 'google_search',
+                label: 'Web Search',
+                args,
+                kind: 'search',
+              });
+            }
+          } else if (stepType === 'google_search_result') {
+            const callId = typeof step.call_id === 'string' ? step.call_id : '';
+            const rawResult = step.result;
+            const summary =
+              typeof rawResult === 'string'
+                ? rawResult.slice(0, 800)
+                : Array.isArray(rawResult)
+                ? `Retrieved ${rawResult.length} search result group(s).`
+                : 'Search completed.';
+            if (callId) {
+              emit({
+                type: 'tool_result',
+                id: callId,
+                name: 'google_search',
+                result: summary,
+                status: 'done',
+                durationMs: 0,
+              });
+            }
+          } else if (stepType === 'url_context_call') {
+            const callId = typeof step.id === 'string' ? step.id : `url-${randomUUID()}`;
+            if (!seenToolCallIds.has(callId)) {
+              seenToolCallIds.add(callId);
+              const args =
+                step.arguments && typeof step.arguments === 'object'
+                  ? (step.arguments as Record<string, unknown>)
+                  : undefined;
+              emit({
+                type: 'tool_call',
+                id: callId,
+                name: 'url_context',
+                label: 'URL Reader',
+                args,
+                kind: 'url_read',
+              });
+            }
+          } else if (stepType === 'url_context_result') {
+            const callId = typeof step.call_id === 'string' ? step.call_id : '';
+            if (callId) {
+              emit({
+                type: 'tool_result',
+                id: callId,
+                name: 'url_context',
+                result: 'Fetched page content.',
+                status: 'done',
+                durationMs: 0,
+              });
+            }
+          } else if (stepType === 'model_output') {
+            const contentBlocks = Array.isArray(step.content)
+              ? (step.content as Array<Record<string, unknown>>)
+              : [];
+            for (const block of contentBlocks) {
+              if (block.type === 'text') {
+                // Fallback if deltas didn't stream text
+                if (!streamedTextInIter && typeof block.text === 'string' && block.text.length > 0) {
+                  emit({ type: 'delta', text: block.text });
+                }
+                const annotations = Array.isArray(block.annotations)
+                  ? (block.annotations as Array<Record<string, unknown>>)
+                  : [];
+                for (const ann of annotations) {
+                  if (
+                    ann.type === 'url_citation' &&
+                    typeof ann.url === 'string' &&
+                    isSafeHttpUrl(ann.url) &&
+                    !seenCitations.has(ann.url)
+                  ) {
+                    seenCitations.add(ann.url);
+                    emit({
+                      type: 'citation',
+                      citation: {
+                        url: ann.url,
+                        title: typeof ann.title === 'string' ? ann.title : undefined,
+                      },
+                    });
+                    const yt = parseYouTubeUrl(ann.url);
+                    if (yt) {
+                      emit({
+                        type: 'youtube_videos',
+                        videos: [
+                          {
+                            videoId: yt.videoId,
+                            title:
+                              typeof ann.title === 'string' && ann.title.trim()
+                                ? ann.title.trim()
+                                : 'YouTube Video',
+                            url: yt.watchUrl,
+                            embedUrl: yt.embedUrl,
+                            thumbnailUrl: yt.thumbnailUrl,
+                            startSeconds: yt.startSeconds,
+                          },
+                        ],
+                      });
+                    }
+                  }
+                }
+              }
+            }
+          } else if (stepType === 'function_call') {
+            const id = typeof step.id === 'string' ? step.id : `fn-${randomUUID()}`;
+            const name = typeof step.name === 'string' ? step.name : '';
+            const args =
+              step.arguments && typeof step.arguments === 'object'
+                ? (step.arguments as Record<string, unknown>)
+                : {};
+            if (name) {
+              functionCalls.push({ id, name, arguments: args });
+            }
+          }
+        }
+
+        // If no custom function calls were requested, the agent turn is complete
+        if (functionCalls.length === 0) {
+          break;
+        }
+
+        // Separate consecutive tool rounds with a clean newline if model emitted preamble text
+        if (streamedTextInIter) {
+          emit({ type: 'delta', text: '\n\n' });
+        }
+
+        // Append full model turn steps (preserves thought signatures + function_call steps)
+        historySteps.push(...turnSteps);
+
+        // Execute every requested tool call and append matching function_result steps
+        const resultSteps: Array<Record<string, unknown>> = [];
+        for (const call of functionCalls) {
+          if (closed) break;
+          const matchingConnector = isConnectorToolName(call.name)
+            ? workingConnectors.find((c) => getConnectorToolName(c.slug) === call.name)
+            : undefined;
+          emit({
+            type: 'tool_call',
+            id: call.id,
+            name: call.name,
+            label: matchingConnector ? matchingConnector.name : getToolLabel(call.name),
+            args: call.arguments,
+            kind: matchingConnector
+              ? 'connector'
+              : call.name.endsWith('_memory')
+              ? 'memory'
+              : call.name.startsWith('youtube_')
+              ? 'youtube'
+              : 'tool_call',
+          });
+
+          const t0 = Date.now();
+          const exec = await executeAgentTool(call.name, call.arguments, {
+            notes: workingNotes,
+            memories: workingMemories,
+            connectors: workingConnectors,
+            emit,
+          });
+          const elapsed = Date.now() - t0;
+
+          emit({
+            type: 'tool_result',
+            id: call.id,
+            name: call.name,
+            result: exec.output,
+            status: exec.ok ? 'done' : 'error',
+            durationMs: elapsed,
+          });
+
+          resultSteps.push({
+            type: 'function_result',
+            call_id: call.id,
+            name: call.name,
+            result: exec.output,
+          });
+        }
+
+        historySteps.push(...resultSteps);
+      }
+
+      emit({
+        type: 'done',
+        durationMs: Date.now() - runStart,
+        iterations,
+      });
+    } catch (err) {
+      if (!closed) {
+        const formatted = formatApiError(err);
+        emit({
+          type: 'error',
+          message: formatted.message,
+          code: formatted.code,
+        });
+      }
+    } finally {
+      if (!res.writableEnded) {
+        res.end();
+      }
+    }
+  });
+
+  // Mount Vite middleware in dev, or serve static dist in production
+  const isProd = process.env.NODE_ENV === 'production';
+  const distDir = path.resolve(__dirname, 'dist');
+
+  if (!isProd) {
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else if (fs.existsSync(distDir)) {
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  app.listen(PORT, '0.0.0.0', () => {
+    console.log(`Relay server listening on http://localhost:${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});
